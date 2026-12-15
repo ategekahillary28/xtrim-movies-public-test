@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 import click
 import requests
-from flask import (Flask, abort, current_app, flash, g, redirect, render_template,
+from flask import (Flask, abort, current_app, flash, g, jsonify, redirect, render_template,
                    request, send_file, session, url_for)
 from flask.cli import with_appcontext
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS movies (
  trailer_filename TEXT UNIQUE,
  license_attribution TEXT NOT NULL DEFAULT '',
  license_source TEXT NOT NULL DEFAULT '',
+ authorized INTEGER NOT NULL DEFAULT 0 CHECK(authorized IN (0,1)),
  uploaded_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS orders (

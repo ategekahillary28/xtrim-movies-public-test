@@ -1,0 +1,113 @@
+ current_app.config.get("DEMO_MODE", False)}
+
+    @app.errorhandler(413)
+    def too_large(_error):
+        flash("That video exceeds the 500 MB upload limit.", "error")
+        return redirect(url_for("owner_dashboard")), 303
+
+    @app.route("/")
+    def index():
+        movies = [dict(movie) for movie in db().execute(
+            "SELECT id,title,description,trailer_filename,license_attribution,license_source,uploaded_at "
+            "FROM movies ORDER BY uploaded_at DESC").fetchall()]
+        # Only advertise a trailer when the referenced managed file is actually
+        # available. Stale DB references render the same safe fallback as no trailer.
+        for movie in movies:
+            movie["trailer_available"] = media_file_available(movie["trailer_filename"])
+        return render_template("index.html", movies=movies)
+
+    @app.route("/register", methods=["GET", "POST"])
+    def register():
+        if current_app.config.get("DEMO_MODE"):
+            abort(404)
+        if request.method == "POST":
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
+                flash("Enter a valid email address.", "error")
+            elif len(password) < 12 or len(password) > 256:
+                flash("Use a password between 12 and 256 characters.", "error")
+            else:
+                try:
+                    db().execute("INSERT INTO users(email,password_hash,role,created_at) VALUES(?,?,'customer',?)",
+                                 (email, generate_password_hash(password), iso(utcnow())))
+                    db().commit()
+                    flash("Account created. Please sign in.", "success")
+                    return redirect(url_for("login"))
+                except sqlite3.IntegrityError:
+                    db().rollback()
+                    flash("An account with that email already exists.", "error")
+        return render_template("register.html")
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if request.method == "POST":
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            # Use the original WSGI peer address, not X-Forwarded-For or a
+            # ProxyFix-rewritten REMOTE_ADDR derived from client headers.
+            peer = request.environ.get("REMOTE_ADDR")
+            proxy_original = request.environ.get("werkzeug.proxy_fix.orig")
+            if isinstance(proxy_original, dict):
+                peer = proxy_original.get("REMOTE_ADDR", peer)
+            key = login_attempt_key(email, peer)
+            try:
+                allowed = reserve_login_attempt(key)
+            except Exception:
+                current_app.logger.exception("Login rate-limit storage unavailable")
+                return render_template("login.html"), 503
+
+            row = (db().execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+                   if allowed and len(email) <= 254 else None)
+            if allowed:
+                safe_password = password if len(password) <= 256 else ""
+                password_hash = row["password_hash"] if row else current_app.config["LOGIN_DUMMY_PASSWORD_HASH"]
+                try:
+                    password_matches = check_password_hash(password_hash, safe_password)
+                except (TypeError, ValueError):
+                    password_matches = False
+                if row and len(password) <= 256 and password_matches:
+                    try:
+                        clear_login_attempts(key)
+                    except Exception:
+                        current_app.logger.exception("Could not clear successful login rate-limit bucket")
+                        return render_template("login.html"), 503
+                    session.clear()
+                    session["user_id"] = row["id"]
+                    session["auth_version"] = row["auth_version"]
+                    session.permanent = True
+                    flash("Welcome back.", "success")
+                    return redirect(url_for("index"))
+            flash("Email or password is incorrect.", "error")
+        return render_template("login.html")
+
+    @app.route("/logout", methods=["POST"])
+    def logout():
+        session.clear()
+        flash("You have been signed out.", "success")
+        return redirect(url_for("index"))
+
+    @app.route("/owner", methods=["GET", "POST"])
+    def owner_dashboard():
+        if not g.user or g.user["role"] != "owner":
+            abort(403)
+        if request.method == "POST":
+            title = request.form.get("title", "").strip()
+            description = request.form.get("description", "").strip()
+            attribution = request.form.get("license_attribution", "").strip()
+            source = request.form.get("license_source", "").strip()
+            video = request.files.get("video")
+            trailer = request.files.get("trailer")
+            if (not title or len(title) > 160 or len(description) > 2000
+                    or len(attribution) > 500 or len(source) > 1000):
+                flash("Check title, description, and license credit lengths.", "error")
+            elif request.form.get("rights_confirmed") != "yes":
+                flash("Confirm you have the copyright holder's permission to host and distribute this movie and publish its trailer.", "error")
+            elif not uploaded_mp4_is_valid(video):
+                flash("Upload a valid MP4 full movie.", "error")
+            elif trailer and trailer.filename and not uploaded_mp4_is_valid(trailer):
+                flash("Trailer must be a valid MP4 video.", "error")
+            elif not upload_has_capacity([video] + ([trailer] if trailer and trailer.filename else [])):
+                flash("Not enough free storage to accept this upload right now.", "error")
+            else:
+                full_name = f"{u

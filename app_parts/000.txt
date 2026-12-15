@@ -1,0 +1,173 @@
+import os
+import re
+import secrets
+import math
+import hashlib
+import hmac
+import ipaddress
+import subprocess
+import shutil
+import sqlite3
+import tempfile
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+import click
+import requests
+from flask import (Flask, abort, current_app, flash, g, redirect, render_template,
+                   request, send_file, session, url_for)
+from flask.cli import with_appcontext
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
+
+BASE_DIR = Path(__file__).resolve().parent
+ALLOWED_EXTENSIONS = {"mp4"}
+MAX_VIDEO_BYTES = 500 * 1024 * 1024
+UPLOAD_FREE_SPACE_RESERVE_BYTES = 64 * 1024 * 1024
+TRAILER_MIN_SECONDS = 5
+TRAILER_MAX_SECONDS = 120
+TRAILER_MAX_START_SECONDS = 24 * 60 * 60
+TRAILER_MAX_OUTPUT_BYTES = 100 * 1024 * 1024
+TRAILER_PROBE_TIMEOUT_SECONDS = 15
+TRAILER_ENCODE_TIMEOUT_SECONDS = 180
+# Prices and durations are fixed server-side selections, not client-supplied values.
+# One-time UGX passes. Months use 30-day periods in this prototype.
+PLANS = {
+    "week": {"name": "7-day access", "amount_ugx": 7000, "duration_days": 7},
+    "two_weeks": {"name": "14-day access", "amount_ugx": 10000, "duration_days": 14},
+    "month": {"name": "30-day access", "amount_ugx": 17000, "duration_days": 30},
+    "two_months": {"name": "60-day access", "amount_ugx": 28000, "duration_days": 60},
+    "three_months": {"name": "90-day access", "amount_ugx": 40000, "duration_days": 90},
+    "six_months": {"name": "180-day access", "amount_ugx": 75000, "duration_days": 180},
+}
+LEGACY_PLAN_ID = "legacy_30"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+ password_hash TEXT NOT NULL,
+ role TEXT NOT NULL DEFAULT 'customer' CHECK(role IN ('customer','owner')),
+ access_until TEXT,
+ auth_version INTEGER NOT NULL DEFAULT 1,
+ created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS movies (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ title TEXT NOT NULL,
+ description TEXT NOT NULL DEFAULT '',
+ filename TEXT NOT NULL UNIQUE,
+ trailer_filename TEXT UNIQUE,
+ license_attribution TEXT NOT NULL DEFAULT '',
+ license_source TEXT NOT NULL DEFAULT '',
+ uploaded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS orders (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ user_id INTEGER NOT NULL REFERENCES users(id),
+ tx_ref TEXT NOT NULL UNIQUE,
+ amount_ugx INTEGER NOT NULL CHECK(amount_ugx > 0),
+ currency TEXT NOT NULL CHECK(currency = 'UGX'),
+ status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','paid')),
+ transaction_id TEXT UNIQUE,
+ plan_id TEXT NOT NULL DEFAULT 'legacy_30',
+ duration_days INTEGER NOT NULL DEFAULT 30 CHECK(duration_days > 0),
+ created_at TEXT NOT NULL,
+ paid_at TEXT
+);
+CREATE TABLE IF NOT EXISTS login_attempts (
+ attempt_key TEXT PRIMARY KEY CHECK(length(attempt_key) = 64),
+ attempts INTEGER NOT NULL CHECK(attempts > 0),
+ window_started INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_movies_uploaded ON movies(uploaded_at DESC);
+"""
+
+# Maximum login POSTs for one normalized account/source-IP pair per fixed window.
+# Successful authentication clears that pair's bucket. Forwarded headers are never used.
+LOGIN_RATE_LIMIT_ATTEMPTS = 5
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = 15 * 60
+LOGIN_RATE_LIMIT_MAX_ROWS = 100_000
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso(value):
+    if not value:
+        return None
+    try:
+        result = datetime.fromisoformat(value)
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=timezone.utc)
+        return result.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(current_app.config["DATABASE"], timeout=15)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+def close_db(_error=None):
+    conn = g.pop("db", None)
+    if conn is not None:
+        conn.close()
+
+
+class FlutterwaveProvider:
+    """Minimal Flutterwave Standard adapter; never trusts redirect parameters."""
+    def __init__(self, secret_key):
+        self.secret_key = secret_key
+        self.base = "https://api.flutterwave.com/v3"
+
+    def create_payment(self, order, user, return_url):
+        payload = {
+            "tx_ref": order["tx_ref"], "amount": order["amount_ugx"],
+            "currency": "UGX", "redirect_url": return_url,
+            "customer": {"email": user["email"]},
+            "payment_options": "mobilemoneyuganda,card",
+            "customizations": {
+                "title": "Xtrim Movies",
+                "description": f"{order['duration_days']}-day movie access (one-time purchase)",
+            },
+        }
+        response = requests.post(
+            f"{self.base}/payments", json=payload,
+            headers={"Authorization": f"Bearer {self.secret_key}"}, timeout=20)
+        response.raise_for_status()
+        data = response.json()
+        link = data.get("data", {}).get("link") if data.get("status") == "success" else None
+        if not isinstance(link, str) or not link.startswith("https://"):
+            raise RuntimeError("Flutterwave did not return a valid checkout link")
+        return link
+
+    def verify_transaction(self, transaction_id):
+        response = requests.get(
+            f"{self.base}/transactions/{transaction_id}/verify",
+            headers={"Authorization": f"Bearer {self.secret_key}"}, timeout=20)
+        response.raise_for_status()
+        return response.json()
+
+
+def payment_ready():
+    base = current_app.config.get("PUBLIC_BASE_URL", "")
+    parsed = urlparse(base)
+    return bool(current_app.config.get("PAYMENT_PROVIDER")
+                and parsed.scheme == "https" and parsed.netloc)
+
+
+def order_plan_is_valid(order):
+    """Reject altered plan

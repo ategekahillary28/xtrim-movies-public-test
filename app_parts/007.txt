@@ -1,0 +1,107 @@
+n")
+    def payment_return():
+        if current_app.config.get("DEMO_MODE"):
+            flash("Temporary demo: payment verification is disabled.", "error")
+            return redirect(url_for("subscribe"))
+        user = g.user
+        tx_ref = request.args.get("tx_ref", "")
+        transaction_id = request.args.get("transaction_id", "")
+        if not user:
+            flash("Sign in with the account that started this payment to check it.", "error")
+            return redirect(url_for("login"))
+        if not re.fullmatch(r"[0-9]{1,40}", transaction_id) or len(tx_ref) > 100:
+            flash("Payment details could not be verified. No access was granted.", "error")
+            return redirect(url_for("subscribe"))
+        order = db().execute("SELECT * FROM orders WHERE tx_ref=? AND user_id=?",
+                             (tx_ref, user["id"])).fetchone()
+        if not order:
+            flash("This payment does not belong to your account.", "error")
+            return redirect(url_for("subscribe"))
+        if not order_plan_is_valid(order):
+            flash("The stored order plan is invalid. No access was granted.", "error")
+            return redirect(url_for("subscribe"))
+        if order["status"] == "paid":
+            flash("This payment has already been applied.", "success")
+            return redirect(url_for("index"))
+        try:
+            verification = current_app.config["PAYMENT_PROVIDER"].verify_transaction(transaction_id)
+        except Exception:
+            current_app.logger.exception("Flutterwave transaction verification failed")
+            flash("Payment verification is temporarily unavailable. No access was granted.", "error")
+            return redirect(url_for("subscribe"))
+        data = verification.get("data") if isinstance(verification, dict) else None
+        matches = (isinstance(data, dict) and verification.get("status") == "success"
+                   and data.get("status") == "successful"
+                   and str(data.get("tx_ref", "")) == order["tx_ref"]
+                   and data.get("currency") == "UGX"
+                   and str(data.get("amount", "")) == str(order["amount_ugx"])
+                   and str(data.get("id", "")) == transaction_id)
+        if not matches:
+            flash("Flutterwave did not confirm this exact payment. No access was granted.", "error")
+            return redirect(url_for("subscribe"))
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            fresh = conn.execute("SELECT * FROM orders WHERE id=?", (order["id"],)).fetchone()
+            if fresh["status"] == "paid":
+                conn.rollback()
+                flash("This payment has already been applied.", "success")
+                return redirect(url_for("index"))
+            if not order_plan_is_valid(fresh):
+                conn.rollback()
+                flash("The stored order plan is invalid. No access was granted.", "error")
+                return redirect(url_for("subscribe"))
+            duplicate = conn.execute("SELECT id FROM orders WHERE transaction_id=? AND id<>?",
+                                     (transaction_id, order["id"])).fetchone()
+            if duplicate:
+                conn.rollback()
+                flash("That transaction was already used. No access was granted.", "error")
+                return redirect(url_for("subscribe"))
+            account = conn.execute("SELECT access_until FROM users WHERE id=?", (user["id"],)).fetchone()
+            now = utcnow()
+            active_until = parse_iso(account["access_until"])
+            start = max(now, active_until) if active_until else now
+            new_until = start + timedelta(days=fresh["duration_days"])
+            updated = conn.execute(
+                "UPDATE orders SET status='paid', transaction_id=?, paid_at=? "
+                "WHERE id=? AND status='pending'",
+                (transaction_id, iso(now), order["id"]))
+            if updated.rowcount != 1:
+                conn.rollback()
+                flash("This payment has already been applied.", "success")
+                return redirect(url_for("index"))
+            conn.execute("UPDATE users SET access_until=? WHERE id=?", (iso(new_until), user["id"]))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            current_app.logger.exception("Could not apply verified payment")
+            flash("Payment was verified but access could not be updated. Contact the site owner.", "error")
+            return redirect(url_for("subscribe"))
+        flash(f"Payment verified. Your {fresh['duration_days']}-day access is active.", "success")
+        return redirect(url_for("index"))
+
+    @app.cli.command("create-owner")
+    @click.argument("email")
+    def create_owner_command(email):
+        """Provision an owner using an interactive password prompt; never public signup."""
+        email = email.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            raise click.ClickException("Enter a valid email address.")
+        password = click.prompt("Owner password", hide_input=True, confirmation_prompt=True)
+        if len(password) < 12 or len(password) > 256:
+            raise click.ClickException("Password must be 12-256 characters.")
+        conn = db()
+        row = conn.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+        if row:
+            conn.execute("UPDATE users SET role='owner',password_hash=?,auth_version=auth_version+1 WHERE id=?",
+                         (generate_password_hash(password), row["id"]))
+            click.echo(f"Owner role assigned to {email}.")
+        else:
+            conn.execute("INSERT INTO users(email,password_hash,role,created_at) VALUES(?,?,?,?)",
+                         (email, generate_password_hash(password), "owner", iso(utcnow())))
+            click.echo(f"Owner account created for {email}.")
+        conn.commit()
+
+    @app.cli.command("init-db")
+    def init_db_command():
+  

@@ -1,0 +1,130 @@
+porary_path, destination)
+            temporary_path = None
+            published = True
+            conn = db()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE movies SET trailer_filename=? WHERE id=?", (stored, movie_id))
+            conn.commit()
+            committed = True
+            if movie["trailer_filename"] != stored:
+                remove_media_file(movie["trailer_filename"])
+            flash("Free public trailer generated from the selected movie segment.", "success")
+        except TrailerGenerationError as exc:
+            if not committed:
+                db().rollback()
+                if published:
+                    remove_media_file(stored)
+            flash(str(exc), "error")
+        except Exception:
+            if not committed:
+                db().rollback()
+                if published:
+                    remove_media_file(stored)
+            current_app.logger.exception("Trailer generation failed for movie %s", movie_id)
+            flash("Trailer generation failed; the previous trailer was kept.", "error")
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    current_app.logger.warning("Could not remove temporary trailer output", exc_info=True)
+        return redirect(url_for("owner_trailer_settings"))
+
+    @app.route("/owner/movies/<int:movie_id>/delete", methods=["POST"])
+    def delete_movie(movie_id):
+        if not g.user or g.user["role"] != "owner":
+            abort(403)
+        movie = db().execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+        if movie:
+            db().execute("DELETE FROM movies WHERE id=?", (movie_id,))
+            db().commit()
+            remove_media_file(movie["filename"])
+            remove_media_file(movie["trailer_filename"])
+            flash("Movie deleted.", "success")
+        return redirect(url_for("owner_dashboard"))
+
+    @app.route("/movies/<int:movie_id>/trailer")
+    def stream_trailer(movie_id):
+        movie = db().execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+        if not movie or not movie["trailer_filename"]:
+            abort(404)
+        path = media_path(movie["trailer_filename"])
+        if not path.is_file():
+            abort(404)
+        response = send_file(path, mimetype="video/mp4", as_attachment=False,
+                             download_name=f"{secure_filename(movie['title']) or 'trailer'}-trailer.mp4", conditional=True)
+        response.headers["Cache-Control"] = "public, max-age=300"
+        return response
+
+    @app.route("/movies/<int:movie_id>/stream")
+    def stream_movie(movie_id):
+        user = g.user
+        if not user:
+            return redirect(url_for("login", next=request.path))
+        if not has_access(user):
+            flash("A current access pass is required to watch movies.", "error")
+            return redirect(url_for("subscribe"))
+        movie = db().execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+        if not movie:
+            abort(404)
+        path = media_path(movie["filename"])
+        if not path.is_file():
+            abort(404)
+        response = send_file(path, mimetype="video/mp4", as_attachment=False,
+                             download_name=f"{secure_filename(movie['title']) or 'movie'}.mp4", conditional=True)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    @app.route("/subscribe")
+    def subscribe():
+        return render_template("subscribe.html", plans=PLANS)
+
+    @app.route("/account/orders")
+    def order_history():
+        if not g.user:
+            return redirect(url_for("login", next=request.path))
+        orders = db().execute(
+            "SELECT tx_ref,amount_ugx,currency,status,plan_id,duration_days,created_at,paid_at "
+            "FROM orders WHERE user_id=? ORDER BY created_at DESC,id DESC",
+            (g.user["id"],),
+        ).fetchall()
+        return render_template("order_history.html", orders=orders, access_active=has_access(g.user))
+
+    @app.route("/subscribe/checkout", methods=["POST"])
+    def checkout():
+        if current_app.config.get("DEMO_MODE"):
+            flash("Temporary demo: online payments are disabled.", "error")
+            return redirect(url_for("subscribe"))
+        if not g.user:
+            return redirect(url_for("login"))
+        plan_id = request.form.get("plan_id", "")
+        plan = PLANS.get(plan_id)
+        if not plan:
+            flash("Choose one of the available access plans.", "error")
+            return redirect(url_for("subscribe"))
+        if not payment_ready():
+            flash("Online payment is not configured yet.", "error")
+            return redirect(url_for("subscribe"))
+        if has_access(g.user):
+            flash("Your access is already active.", "success")
+            return redirect(url_for("index"))
+        tx_ref = f"xtrim_{uuid.uuid4().hex}"
+        conn = db()
+        cursor = conn.execute(
+            "INSERT INTO orders(user_id,tx_ref,amount_ugx,currency,plan_id,duration_days,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (g.user["id"], tx_ref, plan["amount_ugx"], "UGX", plan_id,
+             plan["duration_days"], iso(utcnow())))
+        conn.commit()
+        order = conn.execute("SELECT * FROM orders WHERE id=?", (cursor.lastrowid,)).fetchone()
+        try:
+            base = current_app.config["PUBLIC_BASE_URL"].rstrip("/")
+            link = current_app.config["PAYMENT_PROVIDER"].create_payment(
+                order, g.user, f"{base}{url_for('payment_return')}")
+            return redirect(link, code=303)
+        except Exception:
+            current_app.logger.exception("Could not create Flutterwave checkout")
+            flash("Checkout could not be started. No access has been granted.", "error")
+            return redirect(url_for("subscribe"))
+
+    @app.route("/payment/retur

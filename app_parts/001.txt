@@ -1,0 +1,136 @@
+ facts while preserving pre-migration 30-day orders."""
+    plan_id = order["plan_id"]
+    if plan_id == LEGACY_PLAN_ID:
+        return order["duration_days"] == 30 and order["amount_ugx"] > 0
+    plan = PLANS.get(plan_id)
+    return bool(plan and order["duration_days"] == plan["duration_days"]
+                and order["amount_ugx"] == plan["amount_ugx"])
+
+
+def initialize_schema(conn):
+    """Create tables and safely add fields to databases from older prototypes."""
+    conn.executescript(SCHEMA)
+    user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+    if "auth_version" not in user_columns:
+        conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1")
+    movie_columns = {row["name"] for row in conn.execute("PRAGMA table_info(movies)")}
+    if "trailer_filename" not in movie_columns:
+        conn.execute("ALTER TABLE movies ADD COLUMN trailer_filename TEXT")
+    if "license_attribution" not in movie_columns:
+        conn.execute("ALTER TABLE movies ADD COLUMN license_attribution TEXT NOT NULL DEFAULT ''")
+    if "license_source" not in movie_columns:
+        conn.execute("ALTER TABLE movies ADD COLUMN license_source TEXT NOT NULL DEFAULT ''")
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+    if "plan_id" not in columns:
+        conn.execute("ALTER TABLE orders ADD COLUMN plan_id TEXT NOT NULL DEFAULT 'legacy_30'")
+    if "duration_days" not in columns:
+        conn.execute("ALTER TABLE orders ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 30")
+    conn.commit()
+
+
+def login_attempt_key(email, remote_addr):
+    """Return a non-reversible, secret-keyed key for an account/source-IP pair."""
+    try:
+        address = ipaddress.ip_address(remote_addr)
+        if getattr(address, "ipv4_mapped", None):
+            address = address.ipv4_mapped
+        source = address.compressed
+    except (ValueError, TypeError):
+        # Missing/invalid peer addresses share a conservative fallback bucket.
+        source = "unknown-peer"
+    normalized_email = email if len(email) <= 254 else "<invalid-oversize-email>"
+    email_bytes = normalized_email.encode("utf-8", "replace")
+    source_bytes = source.encode("ascii", "replace")
+    message = (b"xtrim-login-rate-v1" + len(email_bytes).to_bytes(2, "big")
+               + email_bytes + source_bytes)
+    secret = current_app.secret_key
+    if isinstance(secret, str):
+        secret = secret.encode("utf-8")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def reserve_login_attempt(key, now=None):
+    """Atomically reserve a login try; database errors must prevent authentication."""
+    now = int(time.time()) if now is None else int(now)
+    window = LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        # Prune expired rows on every login to bound stored attempt history.
+        conn.execute("DELETE FROM login_attempts WHERE window_started <= ?", (now - window,))
+        row = conn.execute(
+            "SELECT attempts,window_started FROM login_attempts WHERE attempt_key=?", (key,)
+        ).fetchone()
+        if row:
+            started = row["window_started"]
+            # A backwards wall-clock adjustment is treated as active, not as a
+            # reason to reset the counter and permit a burst of guesses.
+            if now < started:
+                conn.commit()
+                return False
+            if now - started >= window:
+                conn.execute("UPDATE login_attempts SET attempts=1,window_started=? WHERE attempt_key=?",
+                             (now, key))
+            elif row["attempts"] >= LOGIN_RATE_LIMIT_ATTEMPTS:
+                conn.commit()
+                return False
+            else:
+                conn.execute("UPDATE login_attempts SET attempts=attempts+1 WHERE attempt_key=?", (key,))
+        else:
+            count = conn.execute("SELECT COUNT(*) FROM login_attempts").fetchone()[0]
+            if count >= LOGIN_RATE_LIMIT_MAX_ROWS:
+                conn.commit()
+                return False
+            conn.execute("INSERT INTO login_attempts(attempt_key,attempts,window_started) VALUES(?,1,?)",
+                         (key, now))
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def clear_login_attempts(key):
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM login_attempts WHERE attempt_key=?", (key,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def uploaded_mp4_is_valid(upload):
+    """Check the claimed extension and ISO BMFF ftyp header before saving."""
+    if not upload or not upload.filename or Path(upload.filename).suffix.lower() != ".mp4":
+        return False
+    if not secure_filename(upload.filename):
+        return False
+    try:
+        upload.stream.seek(0, os.SEEK_END)
+        size = upload.stream.tell()
+        upload.stream.seek(0)
+        header = upload.stream.read(12)
+        upload.stream.seek(0)
+    except (OSError, ValueError):
+        return False
+    return 0 < size <= MAX_VIDEO_BYTES and len(header) >= 8 and header[4:8] == b"ftyp"
+
+
+def upload_has_capacity(uploads):
+    """Require room for all incoming files plus a small operational reserve."""
+    try:
+        required_bytes = 0
+        for upload in uploads:
+            upload.stream.seek(0, os.SEEK_END)
+            required_bytes += upload.stream.tell()
+            upload.stream.seek(0)
+        reserve_bytes = current_app.config.get(
+            "UPLOAD_FREE_SPACE_RESERVE_BYTES", UPLOAD_FREE_SPACE_RESERVE_BYTES)
+        if type(reserve_bytes) is not int or reserve_bytes < 0:
+            raise ValueError("invalid upload free-space reserve")
+        free_bytes = shutil.disk_usage(current_app.config["UPLOAD_FOLDER"]).free
+        return free_bytes >= required_bytes + reserve_bytes
+    except (OSError, ValueError, TypeError):
+        current_

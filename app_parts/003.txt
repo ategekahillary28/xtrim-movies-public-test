@@ -1,0 +1,100 @@
+s).")
+    seconds = float(value)
+    if seconds < minimum or seconds > maximum:
+        if minimum:
+            raise TrailerGenerationError(f"{label.capitalize()} must be between {minimum} and {maximum} seconds.")
+        raise TrailerGenerationError(f"{label.capitalize()} must be between 0 and {maximum} seconds.")
+    return seconds
+
+
+def create_app(test_config=None):
+    app = Flask(__name__, instance_relative_config=True)
+    env_secret = os.environ.get("FLASK_SECRET_KEY")
+    env_database = os.environ.get("XTRIM_DATABASE")
+    env_media_dir = os.environ.get("XTRIM_MEDIA_DIR")
+    app.config.from_mapping(
+        SECRET_KEY=env_secret or secrets.token_hex(32),
+        XTRIM_ENV=os.environ.get("XTRIM_ENV", "development").strip().lower(),
+        DATABASE=env_database or str(Path(app.instance_path) / "xtrim.sqlite3"),
+        UPLOAD_FOLDER=env_media_dir or str(Path(app.instance_path) / "media"),
+        MAX_CONTENT_LENGTH=MAX_VIDEO_BYTES,
+        PAYMENT_SECRET_KEY=os.environ.get("FLUTTERWAVE_SECRET_KEY"),
+        PUBLIC_BASE_URL=os.environ.get("PUBLIC_BASE_URL", ""),
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "1") != "0",
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+        SESSION_REFRESH_EACH_REQUEST=False,
+    )
+    if test_config:
+        app.config.update(test_config)
+    # The Render test deployment opts into XTRIM_ENV=demo. In that mode,
+    # ignore externally supplied secrets and provider settings; keep only a
+    # per-process random session key and never initialize real payments.
+    app.config["DEMO_MODE"] = str(app.config.get("XTRIM_ENV", "")).strip().lower() == "demo"
+    if app.config["DEMO_MODE"]:
+        app.config["SECRET_KEY"] = secrets.token_hex(32)
+        app.config["PAYMENT_SECRET_KEY"] = None
+        app.config["PAYMENT_PROVIDER"] = None
+        app.config["PUBLIC_BASE_URL"] = ""
+        app.config["DATABASE"] = str(Path(app.instance_path) / "xtrim.sqlite3")
+        app.config["UPLOAD_FOLDER"] = str(Path(app.instance_path) / "media")
+    # Perform the same password-hash work for unknown accounts to reduce
+    # account-enumeration timing differences. This value is never persisted.
+    app.config["LOGIN_DUMMY_PASSWORD_HASH"] = generate_password_hash(secrets.token_urlsafe(32))
+    is_production = str(app.config.get("XTRIM_ENV", "development")).strip().lower() in {"prod", "production"}
+    configured_secret = env_secret or (test_config or {}).get("SECRET_KEY")
+    configured_database = env_database or (test_config or {}).get("DATABASE")
+    configured_media_dir = env_media_dir or (test_config or {}).get("UPLOAD_FOLDER")
+    if is_production:
+        if not configured_secret or len(str(app.config.get("SECRET_KEY", ""))) < 32:
+            raise RuntimeError("Production requires an explicit FLASK_SECRET_KEY of at least 32 characters")
+        if not configured_database or not configured_media_dir:
+            raise RuntimeError("Production requires explicit XTRIM_DATABASE and XTRIM_MEDIA_DIR paths")
+        database_path = Path(app.config["DATABASE"])
+        media_path_config = Path(app.config["UPLOAD_FOLDER"])
+        if (not database_path.is_absolute() or str(app.config["DATABASE"]) == ":memory:"
+                or not media_path_config.is_absolute()):
+            raise RuntimeError("Production database and media paths must be absolute persistent-volume paths")
+        base_url = urlparse(app.config.get("PUBLIC_BASE_URL", ""))
+        if base_url.scheme != "https" or not base_url.netloc:
+            raise RuntimeError("Production requires a public HTTPS PUBLIC_BASE_URL")
+        if not app.config.get("SESSION_COOKIE_SECURE"):
+            raise RuntimeError("Production session cookies must have Secure enabled; do not set COOKIE_SECURE=0")
+    Path(app.instance_path).mkdir(parents=True, exist_ok=True)
+    database_path = Path(app.config["DATABASE"])
+    static_path = Path(app.static_folder).resolve()
+    upload_path = Path(app.config["UPLOAD_FOLDER"]).resolve()
+    resolved_database_path = database_path.resolve()
+    if upload_path == static_path or static_path in upload_path.parents:
+        raise ValueError("XTRIM_MEDIA_DIR must be outside the public static directory")
+    if resolved_database_path == static_path or static_path in resolved_database_path.parents:
+        raise ValueError("XTRIM_DATABASE must be outside the public static directory")
+    if is_production and upload_path in resolved_database_path.parents:
+        raise ValueError("Production database file must not be stored inside the media directory")
+    if database_path != Path(":memory:"):
+        database_path.parent.mkdir(parents=True, exist_ok=True)
+    upload_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Full-length media is private at the filesystem layer too, not only by route.
+    upload_path.chmod(0o700)
+    app.config["DATABASE"] = str(resolved_database_path) if str(app.config["DATABASE"]) != ":memory:" else ":memory:"
+    app.config["UPLOAD_FOLDER"] = str(upload_path)
+    app.teardown_appcontext(close_db)
+    secret = app.config.get("PAYMENT_SECRET_KEY")
+    if secret and not app.config.get("PAYMENT_PROVIDER"):
+        app.config["PAYMENT_PROVIDER"] = FlutterwaveProvider(secret)
+
+    @app.before_request
+    def load_user_and_check_csrf():
+        g.user = current_user()
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            supplied = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
+            expected = session.get("csrf_token", "")
+            if not expected or not secrets.compare_digest(str(supplied), str(expected)):
+                abort(400, description="CSRF token missing or invalid")
+
+    @app.context_processor
+    def inject_globals():
+        return {"csrf_token": csrf_token, "user": getattr(g, "user", None),
+                "payment_enabled": payment_ready(), "has_access": has_access,
+                "demo_mode":

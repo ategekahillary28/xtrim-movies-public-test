@@ -9,8 +9,8 @@ uid.uuid4().hex}.mp4"
                         trailer.save(trailer_path)
                         os.chmod(trailer_path, 0o600)
                     db().execute(
-                        "INSERT INTO movies(title,description,filename,trailer_filename,license_attribution,license_source,uploaded_at) "
-                        "VALUES(?,?,?,?,?,?,?)",
+                        "INSERT INTO movies(title,description,filename,trailer_filename,license_attribution,license_source,authorized,uploaded_at) "
+                        "VALUES(?,?,?,?,?,?,1,?)",
                         (title, description, full_name, trailer_name, attribution, source, iso(utcnow())))
                     db().commit()
                     flash("Movie uploaded.", "success")

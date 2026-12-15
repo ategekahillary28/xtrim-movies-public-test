@@ -45,7 +45,7 @@ porary_path, destination)
 
     @app.route("/movies/<int:movie_id>/trailer")
     def stream_trailer(movie_id):
-        movie = db().execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+        movie = db().execute("SELECT * FROM movies WHERE id=? AND authorized=1", (movie_id,)).fetchone()
         if not movie or not movie["trailer_filename"]:
             abort(404)
         path = media_path(movie["trailer_filename"])
@@ -64,7 +64,7 @@ porary_path, destination)
         if not has_access(user):
             flash("A current access pass is required to watch movies.", "error")
             return redirect(url_for("subscribe"))
-        movie = db().execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+        movie = db().execute("SELECT * FROM movies WHERE id=? AND authorized=1", (movie_id,)).fetchone()
         if not movie:
             abort(404)
         path = media_path(movie["filename"])

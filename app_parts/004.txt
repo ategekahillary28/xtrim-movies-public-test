@@ -9,12 +9,38 @@
     def index():
         movies = [dict(movie) for movie in db().execute(
             "SELECT id,title,description,trailer_filename,license_attribution,license_source,uploaded_at "
-            "FROM movies ORDER BY uploaded_at DESC").fetchall()]
+            "FROM movies WHERE authorized=1 ORDER BY uploaded_at DESC").fetchall()]
         # Only advertise a trailer when the referenced managed file is actually
         # available. Stale DB references render the same safe fallback as no trailer.
         for movie in movies:
             movie["trailer_available"] = media_file_available(movie["trailer_filename"])
         return render_template("index.html", movies=movies)
+
+    @app.route("/api/movies", methods=["GET"])
+    def movie_catalog_api():
+        """Return rights-confirmed published titles with available public trailers."""
+        rows = db().execute(
+            "SELECT id,title,description,trailer_filename FROM movies "
+            "WHERE authorized=1 AND trailer_filename IS NOT NULL ORDER BY uploaded_at DESC,id DESC"
+        ).fetchall()
+        movies = []
+        for row in rows:
+            if not media_file_available(row["trailer_filename"]):
+                continue
+            movies.append({
+                "id": row["id"],
+                "title": row["title"],
+                "kind": "movie",
+                "genre": "",
+                "description": row["description"],
+                "poster_url": None,
+                # Relative URL avoids trusting Host headers and points only to
+                # the existing public trailer route, never the full movie.
+                "video_url": url_for("stream_trailer", movie_id=row["id"]),
+            })
+        response = jsonify(movies=movies)
+        response.headers["Cache-Control"] = "public, max-age=60"
+        return response
 
     @app.route("/register", methods=["GET", "POST"])
     def register():

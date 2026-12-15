@@ -1,0 +1,140 @@
+app.logger.exception("Could not verify free space for media upload")
+        return False
+
+
+def media_path(filename):
+    """Resolve only generated MP4 basenames inside the private media directory."""
+    if not isinstance(filename, str) or not re.fullmatch(r"[0-9a-f]{32}\.mp4", filename):
+        abort(404)
+    root = Path(current_app.config["UPLOAD_FOLDER"]).resolve()
+    candidate = root / filename
+    if candidate.is_symlink():
+        abort(404)
+    path = candidate.resolve()
+    if path.parent != root:
+        abort(404)
+    return path
+
+
+def media_file_available(filename):
+    """Return whether a managed media basename currently resolves to a file."""
+    if not isinstance(filename, str) or not re.fullmatch(r"[0-9a-f]{32}\.mp4", filename):
+        return False
+    root = Path(current_app.config["UPLOAD_FOLDER"]).resolve()
+    candidate = root / filename
+    if candidate.is_symlink():
+        return False
+    path = candidate.resolve()
+    if path.parent != root:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def remove_media_file(filename):
+    """Delete only app-generated basenames without following symlinks or DB paths."""
+    if not filename or not re.fullmatch(r"[0-9a-f]{32}\.mp4", filename):
+        return
+    root = Path(current_app.config["UPLOAD_FOLDER"]).resolve()
+    path = root / filename
+    if path.parent != root:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        current_app.logger.warning("Could not remove managed media file", exc_info=True)
+
+
+class TrailerGenerationError(Exception):
+    """Safe, user-displayable errors from trailer generation."""
+
+
+def private_movie_path(filename):
+    """Validate a DB-managed full-movie basename without following symlinks."""
+    if not isinstance(filename, str) or not re.fullmatch(r"[0-9a-f]{32}\.mp4", filename):
+        raise TrailerGenerationError("The stored full movie reference is invalid.")
+    root = Path(current_app.config["UPLOAD_FOLDER"]).resolve()
+    path = root / filename
+    try:
+        if path.is_symlink() or path.resolve().parent != root or not path.is_file():
+            raise TrailerGenerationError("The stored full movie is unavailable.")
+    except OSError as exc:
+        raise TrailerGenerationError("The stored full movie is unavailable.") from exc
+    return path
+
+
+def probe_video_duration(path):
+    """Ask ffprobe for a bounded, numeric duration; never invoke a shell."""
+    try:
+        result = subprocess.run(
+            [current_app.config.get("FFPROBE_BINARY", "ffprobe"), "-v", "error",
+             "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1",
+             str(path)], check=True, capture_output=True, text=True,
+            timeout=TRAILER_PROBE_TIMEOUT_SECONDS)
+    except FileNotFoundError as exc:
+        raise TrailerGenerationError("Trailer tools are unavailable: install FFmpeg and ffprobe.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TrailerGenerationError("The movie could not be inspected in time.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise TrailerGenerationError("The uploaded full movie could not be read by FFmpeg.") from exc
+    try:
+        duration = float(result.stdout.strip())
+    except (TypeError, ValueError) as exc:
+        raise TrailerGenerationError("The movie has no usable duration metadata.") from exc
+    if not math.isfinite(duration) or duration <= 0 or duration > 48 * 60 * 60:
+        raise TrailerGenerationError("The movie has an invalid or unsupported duration.")
+    return duration
+
+
+def encode_movie_trailer(source, target, start_seconds, duration_seconds):
+    """Transcode a bounded selection to a broadly playable, resized MP4 clip."""
+    args = [
+        current_app.config.get("FFMPEG_BINARY", "ffmpeg"), "-hide_banner", "-loglevel", "error",
+        "-nostdin", "-y", "-ss", f"{start_seconds:.2f}", "-i", str(source),
+        "-t", f"{duration_seconds:.2f}", "-map", "0:v:0", "-map", "0:a:0?",
+        "-vf", "fps=30,scale=w='min(1280,iw)':h=-2", "-threads", "2", "-filter_threads", "1",
+        "-c:v", "libx264", "-preset", "veryfast", "-b:v", "2500k",
+        "-maxrate", "3000k", "-bufsize", "6000k", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(target),
+    ]
+    try:
+        subprocess.run(args, check=True, capture_output=True, timeout=TRAILER_ENCODE_TIMEOUT_SECONDS)
+    except FileNotFoundError as exc:
+        raise TrailerGenerationError("Trailer tools are unavailable: install FFmpeg and ffprobe.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TrailerGenerationError("Trailer encoding exceeded the time limit; the previous trailer was kept.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise TrailerGenerationError("FFmpeg could not create a trailer from this movie; the previous trailer was kept.") from exc
+
+
+def current_user():
+    user_id = session.get("user_id")
+    if not user_id:
+        return None
+    user = db().execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not user or session.get("auth_version") != user["auth_version"]:
+        session.clear()
+        return None
+    return user
+
+
+def has_access(user):
+    return bool(user and (user["role"] == "owner" or
+                          ((until := parse_iso(user["access_until"])) and until > utcnow())))
+
+
+def csrf_token():
+    token = session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def parse_seconds_field(raw, label, maximum, minimum=0):
+    """Accept plain decimal seconds only, with at most hundredth-second precision."""
+    value = raw.strip() if isinstance(raw, str) else ""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,2})?", value):
+        raise TrailerGenerationError(f"Enter {label} as seconds (up to two decimal place

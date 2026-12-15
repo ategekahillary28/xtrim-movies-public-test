@@ -1,0 +1,113 @@
+uid.uuid4().hex}.mp4"
+                trailer_name = f"{uuid.uuid4().hex}.mp4" if trailer and trailer.filename else None
+                full_path = media_path(full_name)
+                trailer_path = media_path(trailer_name) if trailer_name else None
+                try:
+                    video.save(full_path)
+                    os.chmod(full_path, 0o600)
+                    if trailer_path:
+                        trailer.save(trailer_path)
+                        os.chmod(trailer_path, 0o600)
+                    db().execute(
+                        "INSERT INTO movies(title,description,filename,trailer_filename,license_attribution,license_source,uploaded_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (title, description, full_name, trailer_name, attribution, source, iso(utcnow())))
+                    db().commit()
+                    flash("Movie uploaded.", "success")
+                    return redirect(url_for("owner_dashboard"))
+                except Exception:
+                    db().rollback()
+                    remove_media_file(full_name)
+                    remove_media_file(trailer_name)
+                    current_app.logger.exception("Movie upload failed")
+                    flash("Upload could not be saved.", "error")
+        movies = db().execute("SELECT * FROM movies ORDER BY uploaded_at DESC").fetchall()
+        return render_template("owner.html", movies=movies)
+
+    @app.route("/owner/settings/trailers")
+    def owner_trailer_settings():
+        if not g.user or g.user["role"] != "owner":
+            abort(403)
+        movies = db().execute("SELECT * FROM movies ORDER BY uploaded_at DESC").fetchall()
+        return render_template("owner_trailer_settings.html", movies=movies)
+
+    @app.route("/owner/movies/<int:movie_id>/trailer", methods=["POST"])
+    def upload_trailer(movie_id):
+        if not g.user or g.user["role"] != "owner":
+            abort(403)
+        movie = db().execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+        if not movie:
+            abort(404)
+        upload = request.files.get("trailer")
+        if request.form.get("rights_confirmed") != "yes":
+            flash("Confirm you have permission to publish this trailer from the copyright holder.", "error")
+            return redirect(url_for("owner_dashboard"))
+        if not uploaded_mp4_is_valid(upload):
+            flash("Upload a valid MP4 trailer.", "error")
+            return redirect(url_for("owner_dashboard"))
+        if not upload_has_capacity([upload]):
+            flash("Not enough free storage to accept this upload right now.", "error")
+            return redirect(url_for("owner_dashboard"))
+        stored = f"{uuid.uuid4().hex}.mp4"
+        destination = media_path(stored)
+        try:
+            upload.save(destination)
+            os.chmod(destination, 0o600)
+            db().execute("UPDATE movies SET trailer_filename=? WHERE id=?", (stored, movie_id))
+            db().commit()
+            remove_media_file(movie["trailer_filename"])
+            flash("Trailer saved.", "success")
+        except Exception:
+            db().rollback()
+            remove_media_file(stored)
+            current_app.logger.exception("Trailer upload failed")
+            flash("Trailer could not be saved.", "error")
+        return redirect(url_for("owner_dashboard"))
+
+    @app.route("/owner/movies/<int:movie_id>/generate-trailer", methods=["POST"])
+    def generate_trailer(movie_id):
+        if not g.user or g.user["role"] != "owner":
+            abort(403)
+        movie = db().execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchone()
+        if not movie:
+            abort(404)
+        if request.form.get("rights_confirmed") != "yes":
+            flash("Confirm you have permission from the copyright holder to publish a public trailer.", "error")
+            return redirect(url_for("owner_trailer_settings"))
+
+        temporary_path = None
+        stored = None
+        published = False
+        committed = False
+        try:
+            start_seconds = parse_seconds_field(
+                request.form.get("start_seconds"), "start time", TRAILER_MAX_START_SECONDS)
+            duration_seconds = parse_seconds_field(
+                request.form.get("duration_seconds"), "duration", TRAILER_MAX_SECONDS,
+                TRAILER_MIN_SECONDS)
+            source = private_movie_path(movie["filename"])
+            source_size = source.stat().st_size
+            if source_size <= 0 or source_size > MAX_VIDEO_BYTES:
+                raise TrailerGenerationError("The full movie is empty or exceeds the 500 MB source limit.")
+            source_duration = probe_video_duration(source)
+            if start_seconds + duration_seconds > source_duration + 0.001:
+                raise TrailerGenerationError(
+                    f"That selection runs past the movie length ({source_duration:.2f} seconds).")
+
+            root = Path(current_app.config["UPLOAD_FOLDER"])
+            with tempfile.NamedTemporaryFile(prefix=".xtrim-trailer-", suffix=".tmp.mp4",
+                                             dir=root, delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+            encode_movie_trailer(source, temporary_path, start_seconds, duration_seconds)
+            if not temporary_path.is_file():
+                raise TrailerGenerationError("FFmpeg did not produce a trailer file; the previous trailer was kept.")
+            output_size = temporary_path.stat().st_size
+            with temporary_path.open("rb") as generated:
+                signature = generated.read(12)
+            if output_size < 12 or output_size > TRAILER_MAX_OUTPUT_BYTES or signature[4:8] != b"ftyp":
+                raise TrailerGenerationError(
+                    "FFmpeg produced an invalid or oversized trailer; the previous trailer was kept.")
+
+            stored = f"{uuid.uuid4().hex}.mp4"
+            destination = media_path(stored)
+            os.replace(tem

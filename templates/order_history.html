@@ -1,0 +1,44 @@
+{% extends 'base.html' %}
+{% block title %}Payment history — Xtrim Movies{% endblock %}
+{% block content %}
+<section class="membership-hero">
+  <div class="eyebrow">YOUR ACCOUNT</div>
+  <h1>Payment<br><em>history.</em></h1>
+  <p>This is a read-only record of orders and payment verification performed by Xtrim Movies.</p>
+</section>
+<section class="plan-card">
+  <article class="plan-option">
+    <div class="plan-top"><span class="plan-label">CURRENT ACCESS</span></div>
+    {% if access_active %}
+      <p class="active-pill">Active{% if user['access_until'] %} until {{ user['access_until'][:10] }} UTC{% endif %}</p>
+    {% else %}
+      <p class="plan-label">No active access pass</p>
+    {% endif %}
+  </article>
+  <h2>Orders</h2>
+  {% if orders %}
+    {% for order in orders %}
+    <article class="plan-option" aria-label="{{ order['duration_days'] }}-day order">
+      <div class="plan-top">
+        <span class="plan-label">{{ order['duration_days'] }}-DAY ACCESS</span>
+        {% if order['status'] == 'paid' %}
+          <span class="active-pill">Payment verified</span>
+        {% else %}
+          <span class="plan-label">Not verified</span>
+        {% endif %}
+      </div>
+      <div class="price">{{ order['currency'] }} {{ '{:,}'.format(order['amount_ugx']) }}</div>
+      <p>Order placed: <time>{{ order['created_at'] }}</time></p>
+      {% if order['status'] == 'paid' and order['paid_at'] %}
+        <p>Verified: <time>{{ order['paid_at'] }}</time></p>
+      {% elif order['status'] != 'paid' %}
+        <p>This order has not been verified as paid. No access was granted for it.</p>
+      {% endif %}
+    </article>
+    {% endfor %}
+    <p class="tiny-note">Only verified payments appear as paid. If you completed payment but an order still says “Not verified,” contact Xtrim Movies support with your account email and payment receipt.</p>
+  {% else %}
+    <article class="plan-option"><p>No payment orders yet.</p><a class="button primary full" href="{{ url_for('subscribe') }}">View access plans →</a></article>
+  {% endif %}
+</section>
+{% endblock %}

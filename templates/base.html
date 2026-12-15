@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11131b">
+  <title>{% block title %}Xtrim Movies{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+{% if demo_mode %}<style>.demo-banner{margin:16px 0 0;padding:12px 15px;border:1px solid #b88c4e;border-radius:6px;background:#352a1c;color:#f5ddb6;font-size:12px;line-height:1.5}.demo-banner strong{letter-spacing:.06em;text-transform:uppercase}</style>{% endif %}
+<header class="site-header"><a class="brand" href="{{ url_for('index') }}"><span class="brand-mark">X</span><span>Xtrim <b>Movies</b></span></a>
+<nav aria-label="Main navigation">
+  <a href="{{ url_for('index') }}">Movies</a><a href="{{ url_for('subscribe') }}">Membership</a>
+  {% if user and user['role'] == 'owner' %}<a href="{{ url_for('owner_dashboard') }}">Manage</a><a href="{{ url_for('owner_trailer_settings') }}">Settings</a>{% endif %}
+  {% if user %}<a href="{{ url_for('order_history') }}">Payment history</a><span class="nav-email">{{ user['email'] }}</span><form method="post" action="{{ url_for('logout') }}" class="inline-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="link-button">Sign out</button></form>
+  {% else %}<a href="{{ url_for('login') }}">Sign in</a>{% if not demo_mode %}<a class="nav-join" href="{{ url_for('register') }}">Join</a>{% endif %}{% endif %}
+</nav></header>
+<main class="page-wrap">
+  {% if demo_mode %}<aside class="demo-banner" role="status"><strong>Temporary demo</strong> — registration and real payments are disabled. Demo database, uploads, and sign-in sessions can disappear on any Render restart or redeploy. Do not upload private or unlicensed material.</aside>{% endif %}
+  {% with messages = get_flashed_messages(with_categories=true) %}{% if messages %}<div class="notices" aria-live="polite">{% for category,message in messages %}<div class="notice {{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer><span>© Xtrim Movies</span><span>Watch responsibly. Movie rights matter.</span></footer>
+</body></html>
